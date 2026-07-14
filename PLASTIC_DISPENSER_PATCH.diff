@@ -1,0 +1,728 @@
+diff -ruN original_base/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h dispenser_work/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h
+--- original_base/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h	2025-08-19 06:52:51.000000000 +0000
++++ dispenser_work/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h	2026-07-13 21:57:32.000000000 +0000
+@@ -93,7 +93,11 @@
+ #define SDPOWER             -1
+ #define SDSS                77
+ #define LED_PIN             13
++#ifdef PLASTIC_DISPENSER
++#define FAN_PIN             -1
++#else
+ #define FAN_PIN              6
++#endif
+ #define FAN_1_PIN           -1
+ #define PS_ON_PIN           -1
+ #define KILL_PIN            -1  // 80 with Smart Controller LCD
+@@ -118,8 +122,13 @@
+ 
+ #define SDCARDDETECT           15
+ 
++#ifdef PLASTIC_DISPENSER
++#define TACH_0                 -1
++#define TACH_1                 -1
++#else
+ #define TACH_0                 79 // !!! changed from 81 (EINY03)
+ #define TACH_1                 80
++#endif
+ 
+ #define IR_SENSOR_PIN 62 //idler sensor @PK0 (digital pin 62/A8)
+ 
+diff -ruN original_base/Prusa-Firmware-MK3/Firmware/ultralcd.cpp dispenser_work/Prusa-Firmware-MK3/Firmware/ultralcd.cpp
+--- original_base/Prusa-Firmware-MK3/Firmware/ultralcd.cpp	2025-08-19 06:52:51.000000000 +0000
++++ dispenser_work/Prusa-Firmware-MK3/Firmware/ultralcd.cpp	2026-07-13 22:57:35.554775661 +0000
+@@ -97,6 +97,13 @@
+ static void lcd_language_menu();
+ #endif
+ static void lcd_main_menu();
++#ifdef PLASTIC_DISPENSER
++static void lcd_dispenser_run();
++static void lcd_dispenser_start_continuous();
++static void lcd_dispenser_timed_select();
++static void lcd_dispenser_timed_confirm();
++static void lcd_dispenser_stop();
++#endif
+ static void lcd_tune_menu();
+ static void lcd_settings_menu();
+ static void lcd_control_temperature_menu();
+@@ -5197,8 +5204,205 @@
+ //! | Fail stats MMU     | mmu
+ //! | Support            | allways
+ //! @endcode
++
++#ifdef PLASTIC_DISPENSER
++static bool dispenser_running = false;
++static bool dispenser_initialized = false;
++static bool dispenser_timed_mode = false;
++static bool dispenser_timer_started = false;
++static uint16_t dispenser_duration_seconds = 10;
++static uint8_t dispenser_confirm_choice = 0; // 0 = No, 1 = Yes
++static unsigned long dispenser_started_ms = 0;
++
++static void lcd_dispenser_stop()
++{
++    dispenser_running = false;
++    dispenser_initialized = false;
++    dispenser_timer_started = false;
++    quickStop();
++    setTargetHotend(0);
++    disable_e0();
++    lcd_setstatuspgm(PSTR("Dispenser stopped"));
++    lcd_return_to_status();
++}
++
++static void lcd_dispenser_begin(bool timed)
++{
++    dispenser_timed_mode = timed;
++    dispenser_running = true;
++    dispenser_initialized = false;
++    dispenser_timer_started = false;
++    setTargetHotend(DISPENSER_TARGET_TEMP);
++    menu_submenu(lcd_dispenser_run);
++}
++
++static void lcd_dispenser_start_continuous()
++{
++    lcd_dispenser_begin(false);
++}
++
++static void lcd_dispenser_timed_select()
++{
++    if (!dispenser_initialized) {
++        dispenser_initialized = true;
++        lcd_encoder = 0;
++    }
++
++    if (lcd_encoder != 0) {
++        int16_t selected = (int16_t)dispenser_duration_seconds + lcd_encoder;
++        if (selected < 1) selected = 1;
++        if (selected > DISPENSER_MAX_TIME_SECONDS) selected = DISPENSER_MAX_TIME_SECONDS;
++        dispenser_duration_seconds = (uint16_t)selected;
++        lcd_encoder = 0;
++        lcd_draw_update = 1;
++    }
++
++    if (LCD_CLICKED) {
++        dispenser_initialized = false;
++        dispenser_confirm_choice = 0;
++        menu_submenu(lcd_dispenser_timed_confirm);
++        return;
++    }
++
++    if (lcd_draw_update) {
++        lcd_set_cursor(0, 0);
++        lcd_puts_P(PSTR("TIMED EXTRUSION"));
++        lcd_set_cursor(0, 1);
++        lcd_puts_P(PSTR("Turn to set time"));
++        lcd_set_cursor(0, 2);
++        lcd_printf_P(PSTR("Duration: %3us"), dispenser_duration_seconds);
++        lcd_set_cursor(0, 3);
++        lcd_puts_P(PSTR("Click to confirm"));
++    }
++}
++
++static void lcd_dispenser_timed_confirm()
++{
++    if (!dispenser_initialized) {
++        dispenser_initialized = true;
++        lcd_encoder = 0;
++    }
++
++    if (lcd_encoder != 0) {
++        dispenser_confirm_choice = lcd_encoder > 0 ? 1 : 0;
++        lcd_encoder = 0;
++        lcd_draw_update = 1;
++    }
++
++    if (LCD_CLICKED) {
++        if (dispenser_confirm_choice) {
++            dispenser_initialized = false;
++            lcd_dispenser_begin(true);
++        } else {
++            dispenser_initialized = false;
++            menu_back();
++        }
++        return;
++    }
++
++    if (lcd_draw_update) {
++        lcd_set_cursor(0, 0);
++        lcd_puts_P(PSTR("READY TO EXTRUDE?"));
++        lcd_set_cursor(0, 1);
++        lcd_printf_P(PSTR("Duration: %3us"), dispenser_duration_seconds);
++        lcd_set_cursor(0, 2);
++        lcd_printf_P(PSTR("%c No    %c Yes"), dispenser_confirm_choice ? ' ' : '>', dispenser_confirm_choice ? '>' : ' ');
++        lcd_set_cursor(0, 3);
++        lcd_puts_P(PSTR("Turn, then click"));
++    }
++}
++
++static void lcd_dispenser_run()
++{
++    if (!dispenser_initialized) {
++        dispenser_initialized = true;
++        lcd_encoder = 0;
++    }
++
++    if (!dispenser_running || get_temp_error() || Stopped) {
++        lcd_dispenser_stop();
++        return;
++    }
++
++    if (LCD_CLICKED) {
++        lcd_dispenser_stop();
++        return;
++    }
++
++    const float actual = degHotend0();
++    const bool hot_enough = actual >= extrude_min_temp && actual >= (DISPENSER_TARGET_TEMP - TEMP_HYSTERESIS);
++    unsigned long elapsed_ms = 0;
++
++    if (hot_enough) {
++        if (dispenser_timed_mode && !dispenser_timer_started) {
++            dispenser_timer_started = true;
++            dispenser_started_ms = _millis();
++        }
++
++        if (dispenser_timer_started)
++            elapsed_ms = _millis() - dispenser_started_ms;
++
++        if (dispenser_timed_mode && elapsed_ms >= (unsigned long)dispenser_duration_seconds * 1000UL) {
++            if (!blocks_queued()) {
++                lcd_dispenser_stop();
++                return;
++            }
++        } else if (!blocks_queued()) {
++            float chunk_mm = DISPENSER_QUEUE_CHUNK_MM;
++            if (dispenser_timed_mode) {
++                const unsigned long total_ms = (unsigned long)dispenser_duration_seconds * 1000UL;
++                const unsigned long remaining_ms = total_ms > elapsed_ms ? total_ms - elapsed_ms : 0;
++                const float remaining_mm = DISPENSER_FEEDRATE_MM_S * ((float)remaining_ms / 1000.0f);
++                if (remaining_mm < chunk_mm) chunk_mm = remaining_mm;
++            }
++            if (chunk_mm > 0.001f) {
++                enable_e0();
++                current_position[E_AXIS] += chunk_mm;
++                plan_buffer_line_curposXYZE(DISPENSER_FEEDRATE_MM_S);
++            }
++        }
++    }
++
++    if (lcd_draw_update) {
++        lcd_set_cursor(0, 0);
++        lcd_puts_P(PSTR("PLASTIC DISPENSER"));
++        lcd_set_cursor(0, 1);
++        if (!hot_enough)
++            lcd_printf_P(PSTR("Heating %3d/%3dC"), (int16_t)actual, (int16_t)DISPENSER_TARGET_TEMP);
++        else
++            lcd_printf_P(PSTR("Extruding %3dC"), (int16_t)actual);
++        lcd_set_cursor(0, 2);
++        if (dispenser_timed_mode) {
++            const uint16_t elapsed_s = dispenser_timer_started ? (uint16_t)(elapsed_ms / 1000UL) : 0;
++            const uint16_t remaining_s = elapsed_s < dispenser_duration_seconds ? dispenser_duration_seconds - elapsed_s : 0;
++            lcd_printf_P(PSTR("Time left: %3us"), remaining_s);
++        } else {
++            lcd_printf_P(PSTR("Speed: %d.%d mm/s"), (int)DISPENSER_FEEDRATE_MM_S,
++                ((int)(DISPENSER_FEEDRATE_MM_S * 10)) % 10);
++        }
++        lcd_set_cursor(0, 3);
++        lcd_puts_P(PSTR("Click to STOP"));
++    }
++}
++#endif
++
+ static void lcd_main_menu()
+ {
++#ifdef PLASTIC_DISPENSER
++    MENU_BEGIN();
++    MENU_ITEM_BACK_P(_T(MSG_INFO_SCREEN));
++    if (!dispenser_running) {
++        MENU_ITEM_FUNCTION_P(PSTR("Continuous extrude"), lcd_dispenser_start_continuous);
++        MENU_ITEM_FUNCTION_P(PSTR("Timed extrude"), lcd_dispenser_timed_select);
++    } else {
++        MENU_ITEM_FUNCTION_P(PSTR("Stop extrusion"), lcd_dispenser_stop);
++    }
++    MENU_ITEM_SUBMENU_P(PSTR("Temperature"), lcd_control_temperature_menu);
++    MENU_ITEM_SUBMENU_P(_T(MSG_SUPPORT), lcd_support_menu);
++    MENU_END();
++    return;
++#endif
++
+ 
+     MENU_BEGIN();
+ 
+diff -ruN original_base/Prusa-Firmware-MK3/Firmware/variants/MK3.h dispenser_work/Prusa-Firmware-MK3/Firmware/variants/MK3.h
+--- original_base/Prusa-Firmware-MK3/Firmware/variants/MK3.h	2025-08-19 06:52:51.000000000 +0000
++++ dispenser_work/Prusa-Firmware-MK3/Firmware/variants/MK3.h	2026-07-13 22:57:35.555595368 +0000
+@@ -18,11 +18,18 @@
+ #define NOZZLE_TYPE "E3Dv6full"
+ 
+ // Printer name
+-#define CUSTOM_MENDEL_NAME "Prusa i3 MK3"
++#define CUSTOM_MENDEL_NAME "Plastic Dispenser"
++
++// Dedicated single-axis plastic dispenser build.
++#define PLASTIC_DISPENSER
++#define DISPENSER_TARGET_TEMP 220
++#define DISPENSER_FEEDRATE_MM_S 2.0f
++#define DISPENSER_QUEUE_CHUNK_MM 0.5f
++#define DISPENSER_MAX_TIME_SECONDS 120
+ 
+ // Electronics
+ #define MOTHERBOARD BOARD_EINSY_1_0a
+-#define STEEL_SHEET
++// disabled for PLASTIC_DISPENSER: #define STEEL_SHEET
+ //#define NEW_FIRST_LAYER_CAL //from front to back
+ #define HAS_SECOND_SERIAL_PORT
+ 
+@@ -128,10 +135,10 @@
+ #define WATCHDOG
+ 
+ // Power panic
+-#define UVLO_SUPPORT
++// disabled for PLASTIC_DISPENSER: #define UVLO_SUPPORT
+ 
+ // Fan check
+-#define FANCHECK
++// disabled for PLASTIC_DISPENSER: #define FANCHECK
+ 
+ // Safety timer
+ #define SAFETYTIMER
+@@ -147,9 +154,9 @@
+ //#define MENU_SERIAL_DUMP        // Enable "Memory dump" in Settings menu
+ 
+ // Filament sensor
+-#define FILAMENT_SENSOR
++// disabled for PLASTIC_DISPENSER: #define FILAMENT_SENSOR
+ #define FILAMENT_SENSOR_TYPE FSENSOR_PAT9125
+-#define FSENSOR_PROBING
++// disabled for PLASTIC_DISPENSER: #define FSENSOR_PROBING
+ 
+ // Backlash -
+ //#define BACKLASH_X
+@@ -347,7 +354,7 @@
+ //#define QUICK_NOZZLE_CHANGE
+ 
+ // Extruder cooling fans
+-#define EXTRUDER_0_AUTO_FAN_PIN   8
++#define EXTRUDER_0_AUTO_FAN_PIN   -1
+ #define EXTRUDER_AUTO_FAN_TEMPERATURE 50
+ #define EXTRUDER_AUTO_FAN_SPEED   255  // == full speed
+ 
+@@ -606,11 +613,11 @@
+ #define TEMP_SENSOR_0 5
+ #endif
+ #if defined(E3D_PT100_BED_WITH_AMP)
+-#define TEMP_SENSOR_BED 247
++#define TEMP_SENSOR_BED 0
+ #elif defined(E3D_PT100_BED_NO_AMP)
+-#define TEMP_SENSOR_BED 148
++#define TEMP_SENSOR_BED 0
+ #else
+-#define TEMP_SENSOR_BED 1
++#define TEMP_SENSOR_BED 0
+ #endif
+ #define TEMP_SENSOR_PINDA 1
+ #define TEMP_SENSOR_AMBIENT 2000
+diff -ruN original_base/Prusa-Firmware-MK3/PLASTIC_DISPENSER_PATCH.diff dispenser_work/Prusa-Firmware-MK3/PLASTIC_DISPENSER_PATCH.diff
+--- original_base/Prusa-Firmware-MK3/PLASTIC_DISPENSER_PATCH.diff	1970-01-01 00:00:00.000000000 +0000
++++ dispenser_work/Prusa-Firmware-MK3/PLASTIC_DISPENSER_PATCH.diff	2026-07-13 22:57:45.400280808 +0000
+@@ -0,0 +1,325 @@
++diff -ruN original_base/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h dispenser_work/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h
++--- original_base/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h	2025-08-19 06:52:51.000000000 +0000
+++++ dispenser_work/Prusa-Firmware-MK3/Firmware/pins_Einsy_1_0.h	2026-07-13 21:57:32.000000000 +0000
++@@ -93,7 +93,11 @@
++ #define SDPOWER             -1
++ #define SDSS                77
++ #define LED_PIN             13
+++#ifdef PLASTIC_DISPENSER
+++#define FAN_PIN             -1
+++#else
++ #define FAN_PIN              6
+++#endif
++ #define FAN_1_PIN           -1
++ #define PS_ON_PIN           -1
++ #define KILL_PIN            -1  // 80 with Smart Controller LCD
++@@ -118,8 +122,13 @@
++ 
++ #define SDCARDDETECT           15
++ 
+++#ifdef PLASTIC_DISPENSER
+++#define TACH_0                 -1
+++#define TACH_1                 -1
+++#else
++ #define TACH_0                 79 // !!! changed from 81 (EINY03)
++ #define TACH_1                 80
+++#endif
++ 
++ #define IR_SENSOR_PIN 62 //idler sensor @PK0 (digital pin 62/A8)
++ 
++diff -ruN original_base/Prusa-Firmware-MK3/Firmware/ultralcd.cpp dispenser_work/Prusa-Firmware-MK3/Firmware/ultralcd.cpp
++--- original_base/Prusa-Firmware-MK3/Firmware/ultralcd.cpp	2025-08-19 06:52:51.000000000 +0000
+++++ dispenser_work/Prusa-Firmware-MK3/Firmware/ultralcd.cpp	2026-07-13 22:57:35.554775661 +0000
++@@ -97,6 +97,13 @@
++ static void lcd_language_menu();
++ #endif
++ static void lcd_main_menu();
+++#ifdef PLASTIC_DISPENSER
+++static void lcd_dispenser_run();
+++static void lcd_dispenser_start_continuous();
+++static void lcd_dispenser_timed_select();
+++static void lcd_dispenser_timed_confirm();
+++static void lcd_dispenser_stop();
+++#endif
++ static void lcd_tune_menu();
++ static void lcd_settings_menu();
++ static void lcd_control_temperature_menu();
++@@ -5197,8 +5204,205 @@
++ //! | Fail stats MMU     | mmu
++ //! | Support            | allways
++ //! @endcode
+++
+++#ifdef PLASTIC_DISPENSER
+++static bool dispenser_running = false;
+++static bool dispenser_initialized = false;
+++static bool dispenser_timed_mode = false;
+++static bool dispenser_timer_started = false;
+++static uint16_t dispenser_duration_seconds = 10;
+++static uint8_t dispenser_confirm_choice = 0; // 0 = No, 1 = Yes
+++static unsigned long dispenser_started_ms = 0;
+++
+++static void lcd_dispenser_stop()
+++{
+++    dispenser_running = false;
+++    dispenser_initialized = false;
+++    dispenser_timer_started = false;
+++    quickStop();
+++    setTargetHotend(0);
+++    disable_e0();
+++    lcd_setstatuspgm(PSTR("Dispenser stopped"));
+++    lcd_return_to_status();
+++}
+++
+++static void lcd_dispenser_begin(bool timed)
+++{
+++    dispenser_timed_mode = timed;
+++    dispenser_running = true;
+++    dispenser_initialized = false;
+++    dispenser_timer_started = false;
+++    setTargetHotend(DISPENSER_TARGET_TEMP);
+++    menu_submenu(lcd_dispenser_run);
+++}
+++
+++static void lcd_dispenser_start_continuous()
+++{
+++    lcd_dispenser_begin(false);
+++}
+++
+++static void lcd_dispenser_timed_select()
+++{
+++    if (!dispenser_initialized) {
+++        dispenser_initialized = true;
+++        lcd_encoder = 0;
+++    }
+++
+++    if (lcd_encoder != 0) {
+++        int16_t selected = (int16_t)dispenser_duration_seconds + lcd_encoder;
+++        if (selected < 1) selected = 1;
+++        if (selected > DISPENSER_MAX_TIME_SECONDS) selected = DISPENSER_MAX_TIME_SECONDS;
+++        dispenser_duration_seconds = (uint16_t)selected;
+++        lcd_encoder = 0;
+++        lcd_draw_update = 1;
+++    }
+++
+++    if (LCD_CLICKED) {
+++        dispenser_initialized = false;
+++        dispenser_confirm_choice = 0;
+++        menu_submenu(lcd_dispenser_timed_confirm);
+++        return;
+++    }
+++
+++    if (lcd_draw_update) {
+++        lcd_set_cursor(0, 0);
+++        lcd_puts_P(PSTR("TIMED EXTRUSION"));
+++        lcd_set_cursor(0, 1);
+++        lcd_puts_P(PSTR("Turn to set time"));
+++        lcd_set_cursor(0, 2);
+++        lcd_printf_P(PSTR("Duration: %3us"), dispenser_duration_seconds);
+++        lcd_set_cursor(0, 3);
+++        lcd_puts_P(PSTR("Click to confirm"));
+++    }
+++}
+++
+++static void lcd_dispenser_timed_confirm()
+++{
+++    if (!dispenser_initialized) {
+++        dispenser_initialized = true;
+++        lcd_encoder = 0;
+++    }
+++
+++    if (lcd_encoder != 0) {
+++        dispenser_confirm_choice = lcd_encoder > 0 ? 1 : 0;
+++        lcd_encoder = 0;
+++        lcd_draw_update = 1;
+++    }
+++
+++    if (LCD_CLICKED) {
+++        if (dispenser_confirm_choice) {
+++            dispenser_initialized = false;
+++            lcd_dispenser_begin(true);
+++        } else {
+++            dispenser_initialized = false;
+++            menu_back();
+++        }
+++        return;
+++    }
+++
+++    if (lcd_draw_update) {
+++        lcd_set_cursor(0, 0);
+++        lcd_puts_P(PSTR("READY TO EXTRUDE?"));
+++        lcd_set_cursor(0, 1);
+++        lcd_printf_P(PSTR("Duration: %3us"), dispenser_duration_seconds);
+++        lcd_set_cursor(0, 2);
+++        lcd_printf_P(PSTR("%c No    %c Yes"), dispenser_confirm_choice ? ' ' : '>', dispenser_confirm_choice ? '>' : ' ');
+++        lcd_set_cursor(0, 3);
+++        lcd_puts_P(PSTR("Turn, then click"));
+++    }
+++}
+++
+++static void lcd_dispenser_run()
+++{
+++    if (!dispenser_initialized) {
+++        dispenser_initialized = true;
+++        lcd_encoder = 0;
+++    }
+++
+++    if (!dispenser_running || get_temp_error() || Stopped) {
+++        lcd_dispenser_stop();
+++        return;
+++    }
+++
+++    if (LCD_CLICKED) {
+++        lcd_dispenser_stop();
+++        return;
+++    }
+++
+++    const float actual = degHotend0();
+++    const bool hot_enough = actual >= extrude_min_temp && actual >= (DISPENSER_TARGET_TEMP - TEMP_HYSTERESIS);
+++    unsigned long elapsed_ms = 0;
+++
+++    if (hot_enough) {
+++        if (dispenser_timed_mode && !dispenser_timer_started) {
+++            dispenser_timer_started = true;
+++            dispenser_started_ms = _millis();
+++        }
+++
+++        if (dispenser_timer_started)
+++            elapsed_ms = _millis() - dispenser_started_ms;
+++
+++        if (dispenser_timed_mode && elapsed_ms >= (unsigned long)dispenser_duration_seconds * 1000UL) {
+++            if (!blocks_queued()) {
+++                lcd_dispenser_stop();
+++                return;
+++            }
+++        } else if (!blocks_queued()) {
+++            float chunk_mm = DISPENSER_QUEUE_CHUNK_MM;
+++            if (dispenser_timed_mode) {
+++                const unsigned long total_ms = (unsigned long)dispenser_duration_seconds * 1000UL;
+++                const unsigned long remaining_ms = total_ms > elapsed_ms ? total_ms - elapsed_ms : 0;
+++                const float remaining_mm = DISPENSER_FEEDRATE_MM_S * ((float)remaining_ms / 1000.0f);
+++                if (remaining_mm < chunk_mm) chunk_mm = remaining_mm;
+++            }
+++            if (chunk_mm > 0.001f) {
+++                enable_e0();
+++                current_position[E_AXIS] += chunk_mm;
+++                plan_buffer_line_curposXYZE(DISPENSER_FEEDRATE_MM_S);
+++            }
+++        }
+++    }
+++
+++    if (lcd_draw_update) {
+++        lcd_set_cursor(0, 0);
+++        lcd_puts_P(PSTR("PLASTIC DISPENSER"));
+++        lcd_set_cursor(0, 1);
+++        if (!hot_enough)
+++            lcd_printf_P(PSTR("Heating %3d/%3dC"), (int16_t)actual, (int16_t)DISPENSER_TARGET_TEMP);
+++        else
+++            lcd_printf_P(PSTR("Extruding %3dC"), (int16_t)actual);
+++        lcd_set_cursor(0, 2);
+++        if (dispenser_timed_mode) {
+++            const uint16_t elapsed_s = dispenser_timer_started ? (uint16_t)(elapsed_ms / 1000UL) : 0;
+++            const uint16_t remaining_s = elapsed_s < dispenser_duration_seconds ? dispenser_duration_seconds - elapsed_s : 0;
+++            lcd_printf_P(PSTR("Time left: %3us"), remaining_s);
+++        } else {
+++            lcd_printf_P(PSTR("Speed: %d.%d mm/s"), (int)DISPENSER_FEEDRATE_MM_S,
+++                ((int)(DISPENSER_FEEDRATE_MM_S * 10)) % 10);
+++        }
+++        lcd_set_cursor(0, 3);
+++        lcd_puts_P(PSTR("Click to STOP"));
+++    }
+++}
+++#endif
+++
++ static void lcd_main_menu()
++ {
+++#ifdef PLASTIC_DISPENSER
+++    MENU_BEGIN();
+++    MENU_ITEM_BACK_P(_T(MSG_INFO_SCREEN));
+++    if (!dispenser_running) {
+++        MENU_ITEM_FUNCTION_P(PSTR("Continuous extrude"), lcd_dispenser_start_continuous);
+++        MENU_ITEM_FUNCTION_P(PSTR("Timed extrude"), lcd_dispenser_timed_select);
+++    } else {
+++        MENU_ITEM_FUNCTION_P(PSTR("Stop extrusion"), lcd_dispenser_stop);
+++    }
+++    MENU_ITEM_SUBMENU_P(PSTR("Temperature"), lcd_control_temperature_menu);
+++    MENU_ITEM_SUBMENU_P(_T(MSG_SUPPORT), lcd_support_menu);
+++    MENU_END();
+++    return;
+++#endif
+++
++ 
++     MENU_BEGIN();
++ 
++diff -ruN original_base/Prusa-Firmware-MK3/Firmware/variants/MK3.h dispenser_work/Prusa-Firmware-MK3/Firmware/variants/MK3.h
++--- original_base/Prusa-Firmware-MK3/Firmware/variants/MK3.h	2025-08-19 06:52:51.000000000 +0000
+++++ dispenser_work/Prusa-Firmware-MK3/Firmware/variants/MK3.h	2026-07-13 22:57:35.555595368 +0000
++@@ -18,11 +18,18 @@
++ #define NOZZLE_TYPE "E3Dv6full"
++ 
++ // Printer name
++-#define CUSTOM_MENDEL_NAME "Prusa i3 MK3"
+++#define CUSTOM_MENDEL_NAME "Plastic Dispenser"
+++
+++// Dedicated single-axis plastic dispenser build.
+++#define PLASTIC_DISPENSER
+++#define DISPENSER_TARGET_TEMP 220
+++#define DISPENSER_FEEDRATE_MM_S 2.0f
+++#define DISPENSER_QUEUE_CHUNK_MM 0.5f
+++#define DISPENSER_MAX_TIME_SECONDS 120
++ 
++ // Electronics
++ #define MOTHERBOARD BOARD_EINSY_1_0a
++-#define STEEL_SHEET
+++// disabled for PLASTIC_DISPENSER: #define STEEL_SHEET
++ //#define NEW_FIRST_LAYER_CAL //from front to back
++ #define HAS_SECOND_SERIAL_PORT
++ 
++@@ -128,10 +135,10 @@
++ #define WATCHDOG
++ 
++ // Power panic
++-#define UVLO_SUPPORT
+++// disabled for PLASTIC_DISPENSER: #define UVLO_SUPPORT
++ 
++ // Fan check
++-#define FANCHECK
+++// disabled for PLASTIC_DISPENSER: #define FANCHECK
++ 
++ // Safety timer
++ #define SAFETYTIMER
++@@ -147,9 +154,9 @@
++ //#define MENU_SERIAL_DUMP        // Enable "Memory dump" in Settings menu
++ 
++ // Filament sensor
++-#define FILAMENT_SENSOR
+++// disabled for PLASTIC_DISPENSER: #define FILAMENT_SENSOR
++ #define FILAMENT_SENSOR_TYPE FSENSOR_PAT9125
++-#define FSENSOR_PROBING
+++// disabled for PLASTIC_DISPENSER: #define FSENSOR_PROBING
++ 
++ // Backlash -
++ //#define BACKLASH_X
++@@ -347,7 +354,7 @@
++ //#define QUICK_NOZZLE_CHANGE
++ 
++ // Extruder cooling fans
++-#define EXTRUDER_0_AUTO_FAN_PIN   8
+++#define EXTRUDER_0_AUTO_FAN_PIN   -1
++ #define EXTRUDER_AUTO_FAN_TEMPERATURE 50
++ #define EXTRUDER_AUTO_FAN_SPEED   255  // == full speed
++ 
++@@ -606,11 +613,11 @@
++ #define TEMP_SENSOR_0 5
++ #endif
++ #if defined(E3D_PT100_BED_WITH_AMP)
++-#define TEMP_SENSOR_BED 247
+++#define TEMP_SENSOR_BED 0
++ #elif defined(E3D_PT100_BED_NO_AMP)
++-#define TEMP_SENSOR_BED 148
+++#define TEMP_SENSOR_BED 0
++ #else
++-#define TEMP_SENSOR_BED 1
+++#define TEMP_SENSOR_BED 0
++ #endif
++ #define TEMP_SENSOR_PINDA 1
++ #define TEMP_SENSOR_AMBIENT 2000
+diff -ruN original_base/Prusa-Firmware-MK3/PLASTIC_DISPENSER_README.md dispenser_work/Prusa-Firmware-MK3/PLASTIC_DISPENSER_README.md
+--- original_base/Prusa-Firmware-MK3/PLASTIC_DISPENSER_README.md	1970-01-01 00:00:00.000000000 +0000
++++ dispenser_work/Prusa-Firmware-MK3/PLASTIC_DISPENSER_README.md	2026-07-13 22:57:45.133673364 +0000
+@@ -0,0 +1,70 @@
++# Plastic Dispenser Firmware Fork
++
++This fork targets an Einsy RAMBo with its original TMC2130 extruder driver, one extruder heater, one hotend thermistor, and the stock LCD/encoder.
++
++## Hardware intentionally absent
++
++- X, Y, and Z motors
++- Heated bed and bed thermistor
++- Hotend and print fans, including tachometer inputs
++- Filament sensor
++- SD-card workflow in the LCD interface
++- Power-panic workflow
++
++## Operator workflow
++
++1. Open the main menu.
++2. Select **Start extrusion**.
++3. The hotend heats to `DISPENSER_TARGET_TEMP` (default 220 C).
++4. Once the hotend is safely above the cold-extrusion threshold and near target, the extruder runs continuously.
++5. Press the encoder to stop. Stopping disables the extruder and turns the heater target off.
++
++The running screen displays actual/target temperature, configured extrusion speed, and the stop instruction.
++
++## Configuration
++
++Edit these values in `Firmware/variants/MK3.h`:
++
++```cpp
++#define DISPENSER_TARGET_TEMP 220
++#define DISPENSER_FEEDRATE_MM_S 2.0f
++#define DISPENSER_QUEUE_CHUNK_MM 4.0f
++```
++
++`DISPENSER_QUEUE_CHUNK_MM` is deliberately small so the stop command does not leave a large queued extrusion move.
++
++## Safety retained
++
++- Hotend PID control
++- Hotend thermistor monitoring
++- Minimum and maximum temperature faults
++- Cold-extrusion prevention
++- Existing Prusa thermal safety/error handling
++
++## Important limitations of this first working fork
++
++The legacy X/Y/Z planner structures and TMC initialization remain compiled, but the dedicated LCD interface never commands those axes. This minimizes risk for the first hardware test. A later cleanup can physically remove those modules after functional validation.
++
++SD support remains compiled internally because this firmware version has source dependencies on it, but no SD-print option is exposed by the dedicated main menu.
++
++## Build target
++
++Build the `MK3` variant using the repository's CMake process. This source package has not been hardware-validated. Bench-test with the heater disconnected first, then verify the thermistor reading and emergency stop behavior before energizing the heater.
++
++## Timed extrusion workflow
++
++The main menu now offers both `Continuous extrude` and `Timed extrude`.
++
++Timed extrusion workflow:
++
++1. Rotate the encoder to select 1–120 seconds.
++2. Click the encoder to continue.
++3. On `READY TO EXTRUDE?`, rotate between `No` and `Yes`.
++4. Click `Yes` to heat and run.
++5. Timing begins only after the nozzle reaches the safe extrusion temperature.
++6. Click at any point to stop immediately.
++
++The maximum duration is controlled by `DISPENSER_MAX_TIME_SECONDS` in
++`Firmware/variants/MK3.h`. The extrusion queue chunk was reduced to 0.5 mm and
++only one motion block is queued at a time, improving stop responsiveness and
++timed-dose accuracy.
